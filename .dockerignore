@@ -1,0 +1,10 @@
+.git
+*.pyc
+__pycache__
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.safetensors
+.env

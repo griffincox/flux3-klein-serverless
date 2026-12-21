@@ -1,0 +1,10 @@
+__pycache__
+*.pyc
+.DS_Store
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.safetensors
+.env
