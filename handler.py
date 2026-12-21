@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
-"""Runpod Serverless worker: FLUX.3 Image Klein (step-distilled and base).
+"""Runpod Serverless worker: FLUX.3 Image Klein (step-distilled, 16 steps).
 
 Text-to-image and reference-conditioned image editing through the Hugging Face
-diffusers modular pipelines. Reference images are optional (0-10): with none the
-model runs text-to-image; with one or more it runs image editing /
-multi-reference composition.
-
-Two checkpoints are loaded:
-  - "distilled" (default): 16 steps, no CFG, flow-map checkpoint.
-  - "base": 50 steps, CFG (guidance, default 4.0), the LoRA-ready checkpoint.
-    If "loras" is passed and "model" is omitted, "base" is selected.
-LoRAs are diffusers/Comfy-style FLUX.3 LoRAs loaded via Flux3LoraLoaderMixin.
+diffusers modular pipeline (Flux3DistilledAutoBlocks). Reference images are
+optional (0-10): with none the model runs text-to-image; with one or more it
+runs image editing / multi-reference composition.
 
 The prompt upsampler block is intentionally not loaded: the model receives the
 caller's caption verbatim. Write prompts as full captions describing the target
 image (subject, composition, lighting, atmosphere).
 
-Weights: FLUX.3 Image Klein (FLUX Kommunity License), bf16 transformers,
+Weights: FLUX.3 Image Klein (FLUX Kommunity License), fp8r transformer variant,
 Qwen3-VL-4B text encoder, FLUX.2 VAE. No safety classifier is loaded.
 """
 
@@ -38,12 +32,9 @@ import torch
 from PIL import Image, ImageOps
 
 MODEL_DIR = os.environ.get("FLUX3_DIR", "/opt/models/flux3")
-BASE_MODEL_DIR = os.environ.get("FLUX3_BASE_DIR", "/opt/models/flux3-base")
-CKPT_PATH = os.environ.get("FLUX3_CKPT", os.path.join(MODEL_DIR, "model.safetensors"))
-BASE_CKPT_PATH = os.environ.get("FLUX3_BASE_CKPT", os.path.join(BASE_MODEL_DIR, "model.safetensors"))
-LORA_CACHE_DIR = os.environ.get("FLUX3_LORA_CACHE", "/tmp/flux3_loras")
-MAX_LORA_BYTES = 2 * 1024 * 1024 * 1024
-MAX_LORAS = 8
+CKPT_PATH = os.environ.get(
+    "FLUX3_CKPT", os.path.join(MODEL_DIR, "variants", "fp8r", "model.safetensors")
+)
 MAX_INLINE_BYTES = 12 * 1024 * 1024
 MAX_REFERENCES = 10
 MIN_SIDE = 64
@@ -52,192 +43,58 @@ MAX_SEQUENCE_LENGTH = 8192
 DEFAULT_LAYERS = [4, 8, 12, 16, 20, 24, 28, 32]
 
 DEFAULTS: dict[str, Any] = {
+    "steps": 16,
     "output_format": "png",
     "jpeg_quality": 95,
     "max_sequence_length": 8192,
     "num_images": 1,
-    "guidance": 4.0,
 }
-DEFAULT_STEPS = {"distilled": 16, "base": 50}
 
-_PIPES: dict[str, Any] | None = None
+_PIPE = None
 _PIPE_LOCK = threading.Lock()
 _CALL_LOCK = threading.Lock()
-_LORA_STATE: dict[str, dict[str, Any]] = {}
 
 
 def _log(msg: str) -> None:
     print(f"[flux3-worker] {msg}", flush=True)
 
 
-def _build_pipe(model_dir: str, ckpt_path: str, shared: dict[str, Any] | None = None):
-    from diffusers import Flux3Transformer2DModel, ModularPipeline
-
-    if not os.path.isdir(model_dir):
-        raise RuntimeError(f"model directory not found: {model_dir}")
-    if not os.path.exists(ckpt_path):
-        raise RuntimeError(f"checkpoint not found: {ckpt_path}")
-
-    base = ModularPipeline.from_pretrained(model_dir)
-    blocks = base.blocks
-    if "prompt_upsampler" in getattr(blocks, "sub_blocks", {}):
-        blocks.sub_blocks.pop("prompt_upsampler")
-    pipe = blocks.init_pipeline(model_dir)
-    if shared is None:
-        pipe.load_components(
-            names=["text_encoder", "tokenizer", "vae"],
-            dtype={"vae": torch.float32, "default": torch.bfloat16},
-        )
-    else:
-        pipe.update_components(**shared)
-    transformer = Flux3Transformer2DModel.from_single_file(
-        ckpt_path,
-        config=model_dir,
-        subfolder="transformer",
-        dtype=torch.bfloat16,
-    )
-    pipe.update_components(transformer=transformer)
-    pipe.to("cuda")
-    return pipe
-
-
-def get_pipes() -> dict[str, Any]:
-    """Load both checkpoints once: step-distilled (16 steps) and base (50 steps, CFG, LoRA-ready)."""
-    global _PIPES
-    if _PIPES is None:
-        with _PIPE_LOCK:
-            if _PIPES is None:
-                t0 = time.time()
-                _log("loading distilled pipeline (text encoder, tokenizer, VAE, transformer)")
-                distilled = _build_pipe(MODEL_DIR, CKPT_PATH)
-                _log(f"distilled ready ({time.time() - t0:.1f}s); loading base pipeline")
-                shared = {
-                    "text_encoder": distilled.text_encoder,
-                    "tokenizer": distilled.tokenizer,
-                    "vae": distilled.vae,
-                }
-                base = _build_pipe(BASE_MODEL_DIR, BASE_CKPT_PATH, shared=shared)
-                _PIPES = {"distilled": distilled, "base": base}
-                _log(f"both pipelines ready in {time.time() - t0:.1f}s")
-    return _PIPES
-
-
 def get_pipe():
-    """Backward-compatible accessor for the default (distilled) pipeline."""
-    return get_pipes()["distilled"]
+    global _PIPE
+    if _PIPE is None:
+        with _PIPE_LOCK:
+            if _PIPE is None:
+                from diffusers import BFLQuantizationConfig, Flux3Transformer2DModel, ModularPipeline
 
+                if not os.path.isdir(MODEL_DIR):
+                    raise RuntimeError(f"model directory not found: {MODEL_DIR}")
+                if not os.path.exists(CKPT_PATH):
+                    raise RuntimeError(f"checkpoint not found: {CKPT_PATH}")
 
-def _parse_loras(inp: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = inp.get("loras")
-    if raw is None and inp.get("lora") is not None:
-        raw = inp["lora"]
-    if raw is None and inp.get("lora_source") is not None:
-        raw = [{"source": inp["lora_source"], "weight": inp.get("lora_weight", 1.0)}]
-    if raw is None:
-        return []
-    if isinstance(raw, (str, dict)):
-        raw = [raw]
-    if not isinstance(raw, list):
-        raise ValueError("loras must be a list of sources or {source, weight} objects")
-    if len(raw) > MAX_LORAS:
-        raise ValueError(f"at most {MAX_LORAS} LoRAs per request (got {len(raw)})")
-    out = []
-    for i, item in enumerate(raw):
-        if isinstance(item, str):
-            src, weight, weight_name = item.strip(), 1.0, None
-        elif isinstance(item, dict):
-            src = item.get("source") or item.get("repo") or item.get("path") or item.get("url") or item.get("id")
-            weight = item.get("weight", item.get("scale", 1.0))
-            weight_name = item.get("weight_name") or item.get("file")
-            if src is not None:
-                src = str(src).strip()
-        else:
-            raise ValueError(f"unsupported lora entry at index {i}")
-        if not src:
-            raise ValueError(f"lora {i + 1} needs a source")
-        try:
-            weight = float(weight)
-        except (TypeError, ValueError):
-            raise ValueError(f"lora {i + 1} weight must be a number")
-        if not (0.0 <= weight <= 2.0):
-            raise ValueError(f"lora {i + 1} weight must be between 0 and 2 (got {weight})")
-        out.append({"source": src, "weight": weight, "weight_name": str(weight_name) if weight_name else None})
-    return out
-
-
-def _download_lora(url: str) -> str:
-    os.makedirs(LORA_CACHE_DIR, exist_ok=True)
-    key = hashlib.sha256(url.encode()).hexdigest()[:32]
-    dest = os.path.join(LORA_CACHE_DIR, f"{key}.safetensors")
-    if os.path.exists(dest) and os.path.getsize(dest) > 1024:
-        return dest
-    req = urllib.request.Request(url, headers={"User-Agent": "flux3-worker/1.0"})
-    tmp = dest + ".part"
-    total = 0
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        while True:
-            chunk = r.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_LORA_BYTES:
-                f.close()
-                os.remove(tmp)
-                raise ValueError(f"lora download exceeds {MAX_LORA_BYTES} bytes")
-            f.write(chunk)
-    os.replace(tmp, dest)
-    return dest
-
-
-def _resolve_lora_source(entry: dict[str, Any]) -> tuple[str, str | None]:
-    src = os.path.expanduser(entry["source"])
-    weight_name = entry.get("weight_name")
-    if src.startswith(("http://", "https://")):
-        m = re.match(r"https?://huggingface\.co/([^/]+/[^/?#]+)", src)
-        if m and "resolve/" not in src and "/blob/" not in src:
-            return m.group(1), weight_name
-        return _download_lora(src), None
-    if src.startswith(("/", "./", "../", "~")) or os.path.exists(src):
-        if not os.path.exists(src):
-            raise ValueError(f"lora file not found: {src}")
-        return src, None
-    # Hugging Face repo id, e.g. "owner/repo"
-    return src, weight_name
-
-
-def _apply_loras(pipe: Any, model: str, loras: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    state = _LORA_STATE.setdefault(model, {"sig": None, "names": []})
-    if not loras:
-        if state["sig"] is not None:
-            _log("unloading LoRAs")
-            pipe.unload_lora_weights()
-            state["sig"] = None
-            state["names"] = []
-        return []
-    resolved = []
-    for entry in loras:
-        src, wn = _resolve_lora_source(entry)
-        resolved.append((src, wn, entry["weight"]))
-    sig = tuple((s, w) for s, w, _ in resolved)
-    if sig != state["sig"]:
-        if state["sig"] is not None:
-            _log("unloading previous LoRAs")
-            pipe.unload_lora_weights()
-        names = []
-        for i, (src, wn, wt) in enumerate(resolved):
-            name = f"lora_{i}"
-            kwargs: dict[str, Any] = {"adapter_name": name}
-            if wn:
-                kwargs["weight_name"] = wn
-            _log(f"loading LoRA {name}: {src} (weight_name={wn}) weight={wt}")
-            pipe.load_lora_weights(src, **kwargs)
-            names.append(name)
-        pipe.set_adapters(names, adapter_weights=[float(w) for _, _, w in resolved])
-        state["sig"] = sig
-        state["names"] = names
-    else:
-        pipe.set_adapters(state["names"], adapter_weights=[float(w) for _, _, w in resolved])
-    return [{"source": l["source"], "weight": l["weight"], "weight_name": l.get("weight_name")} for l in loras]
+                t0 = time.time()
+                base = ModularPipeline.from_pretrained(MODEL_DIR)
+                blocks = base.blocks
+                if "prompt_upsampler" in getattr(blocks, "sub_blocks", {}):
+                    blocks.sub_blocks.pop("prompt_upsampler")
+                pipe = blocks.init_pipeline(MODEL_DIR)
+                _log(f"loading text encoder, tokenizer and VAE ({time.time() - t0:.1f}s)")
+                pipe.load_components(
+                    names=["text_encoder", "tokenizer", "vae"],
+                    dtype={"vae": torch.float32, "default": torch.bfloat16},
+                )
+                _log(f"loading transformer {CKPT_PATH} ({time.time() - t0:.1f}s)")
+                transformer = Flux3Transformer2DModel.from_single_file(
+                    CKPT_PATH,
+                    config=MODEL_DIR,
+                    subfolder="transformer",
+                    quantization_config=BFLQuantizationConfig(compute_dtype=torch.bfloat16),
+                    dtype=torch.bfloat16,
+                )
+                pipe.update_components(transformer=transformer)
+                pipe.to("cuda")
+                _PIPE = pipe
+                _log(f"pipeline ready in {time.time() - t0:.1f}s")
+    return _PIPE
 
 
 def _decode_data_url(s: str) -> bytes:
@@ -355,38 +212,13 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("prompt is required and must be a non-empty string")
     prompt = prompt.strip()
 
-    loras = _parse_loras(inp)
-    model = str(inp.get("model") or ("base" if loras else "distilled")).lower().strip()
-    if model not in ("distilled", "base"):
-        raise ValueError("model must be 'distilled' or 'base'")
-
     images = _collect_images(inp)
     width = _get_side(inp, "width")
     height = _get_side(inp, "height")
     if (width is None) != (height is None):
         raise ValueError("pass both width and height, or neither")
 
-    steps_raw = inp.get("steps")
-    if steps_raw is None:
-        steps_raw = inp.get("num_inference_steps")
-    if steps_raw is None:
-        steps = DEFAULT_STEPS[model]
-    else:
-        if isinstance(steps_raw, bool) or not isinstance(steps_raw, (int, float, str)):
-            raise ValueError("steps must be an integer")
-        steps = int(steps_raw)
-        if steps < 1 or steps > 100:
-            raise ValueError(f"steps must be between 1 and 100 (got {steps})")
-
-    guidance = float(DEFAULTS["guidance"])
-    if model == "base" and inp.get("guidance") is not None:
-        g = inp["guidance"]
-        if isinstance(g, bool) or not isinstance(g, (int, float, str)):
-            raise ValueError("guidance must be a number")
-        guidance = float(g)
-        if not (0.0 <= guidance <= 20.0):
-            raise ValueError(f"guidance must be between 0 and 20 (got {guidance})")
-
+    steps = _get_int(inp, "steps", inp.get("num_inference_steps", DEFAULTS["steps"]), 1, 50)
     num_images = _get_int(inp, "num_images", inp.get("num_images_per_prompt", DEFAULTS["num_images"]), 1, 4)
     max_sequence_length = _get_int(
         inp, "max_sequence_length", DEFAULTS["max_sequence_length"], 128, MAX_SEQUENCE_LENGTH
@@ -420,7 +252,7 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         seed = int(seed_v) % (2**32)
     name = _sanitize_name(str(inp.get("filename") or inp.get("name") or "flux3_klein"))
 
-    pipe = get_pipes()[model]
+    pipe = get_pipe()
     kwargs: dict[str, Any] = {
         "prompt": prompt,
         "num_inference_steps": steps,
@@ -439,9 +271,6 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
 
     t0 = time.time()
     with _CALL_LOCK:
-        applied_loras = _apply_loras(pipe, model, loras)
-        if model == "base":
-            pipe.guider = pipe.guider.new(guidance_scale=guidance)
         generator = torch.Generator(device="cpu").manual_seed(seed)
         kwargs["generator"] = generator
         with torch.inference_mode():
@@ -483,9 +312,6 @@ def run_job(inp: dict[str, Any]) -> dict[str, Any]:
         "data_base64": first["data_base64"],
         "seed": seed,
         "steps": steps,
-        "model": model,
-        "guidance": guidance if model == "base" else None,
-        "loras": applied_loras,
         "references": len(images),
         "output_format": "jpeg" if first["mime"] == "image/jpeg" else out_format,
         "generation_seconds": gen_seconds,
@@ -507,5 +333,5 @@ if __name__ == "__main__":
     import runpod
 
     _log("starting worker")
-    get_pipes()
+    get_pipe()
     runpod.serverless.start({"handler": handler})
