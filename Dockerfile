@@ -39,7 +39,8 @@ RUN set -e; mkdir -p /opt/models/flux3/transformer /opt/models/flux3/variants/fp
     && curl -fsSL --retry 5 --retry-delay 3 -o text_encoder/model-00001-of-00002.safetensors "$HF_BASE/text_encoder/model-00001-of-00002.safetensors" \
     && curl -fsSL --retry 5 --retry-delay 3 -o text_encoder/model-00002-of-00002.safetensors "$HF_BASE/text_encoder/model-00002-of-00002.safetensors" \
     && curl -fsSL --retry 5 --retry-delay 3 -o vae/diffusion_pytorch_model.safetensors "$HF_BASE/vae/diffusion_pytorch_model.safetensors" \
-    && echo "30054053f630725b488aead9a81b422793cee18027856a16bd17b902ad612018  variants/fp8r/model.safetensors" \
+    && printf '%s\n' \
+       "30054053f630725b488aead9a81b422793cee18027856a16bd17b902ad612018  variants/fp8r/model.safetensors" \
        "30a01a0556622645a3cce87b655bbbbbc1f170c196099f1b666c93202c3339a9  text_encoder/model-00001-of-00002.safetensors" \
        "046296a2a387efb43b0c997d5833c789604d168834f6e0d3064bf7bb13d002a6  text_encoder/model-00002-of-00002.safetensors" \
        "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5  vae/diffusion_pytorch_model.safetensors" \
